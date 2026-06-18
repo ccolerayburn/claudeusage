@@ -1,0 +1,14 @@
+# Generated shortcut
+Claude Usage.lnk
+
+# Build/runtime artifacts
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
