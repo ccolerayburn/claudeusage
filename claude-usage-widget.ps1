@@ -1,8 +1,15 @@
 #requires -Version 5.1
+param(
+    [switch]$Preview,
+    [string]$ScreenshotPath
+)
+
 <#
   Claude Usage Widget
   --------------------
-  A tiny always-on-top WPF window that mirrors the output of Claude Code's /usage.
+  A tiny always-on-top WPF window that mirrors Claude Code's current usage model.
+  Usage-credit accounts show the real dollar amount available this month. Older
+  plan accounts fall back to the rolling session and weekly percentage bars.
 
   Data source: https://api.anthropic.com/api/oauth/usage  (the same endpoint /usage uses)
   Auth:        OAuth access token read fresh from %USERPROFILE%\.claude\.credentials.json
@@ -60,19 +67,61 @@ $script:LastFetch    = [DateTime]::MinValue
 # Data
 # ---------------------------------------------------------------------------
 function Get-Usage {
-    if (-not (Test-Path $script:CredPath)) {
-        throw "Credentials file not found. Is Claude Code installed/signed in?"
+    if ($Preview) {
+        if ($env:CLAUDE_USAGE_WIDGET_PREVIEW_MODE -eq 'legacy') {
+            return [pscustomobject]@{
+                five_hour = [pscustomobject]@{ utilization = 42; resets_at = (Get-Date).AddHours(2).ToString('o') }
+                seven_day = [pscustomobject]@{ utilization = 68; resets_at = (Get-Date).AddDays(3).ToString('o') }
+                seven_day_sonnet = [pscustomobject]@{ utilization = 21; resets_at = (Get-Date).AddDays(3).ToString('o') }
+            }
+        }
+        if ($env:CLAUDE_USAGE_WIDGET_PREVIEW_MODE -eq 'unlimited') {
+            return [pscustomobject]@{
+                extra_usage = [pscustomobject]@{
+                    is_enabled = $true
+                    monthly_limit = $null
+                    used_credits = 4137
+                    utilization = 0
+                    currency = 'USD'
+                }
+            }
+        }
+        return [pscustomobject]@{
+            extra_usage = [pscustomobject]@{
+                is_enabled   = $true
+                monthly_limit = 15000
+                used_credits  = 4137
+                utilization   = 27.58
+                currency      = 'USD'
+            }
+        }
     }
-    $creds = Get-Content $script:CredPath -Raw | ConvertFrom-Json
-    $o = $creds.claudeAiOauth
-    if (-not $o -or -not $o.accessToken) { throw "No OAuth token in credentials file." }
 
-    if ($o.expiresAt -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt [int64]$o.expiresAt)) {
-        throw "Token expired. Open/run Claude Code to refresh it."
+    # Claude Code can inject its OAuth token for child processes. Prefer that
+    # current session token, then fall back to the legacy credentials file.
+    $accessToken = $env:CLAUDE_CODE_OAUTH_TOKEN
+
+    if (-not (Test-Path $script:CredPath)) {
+        if (-not $accessToken) {
+            throw "No Claude Code sign-in found. Run Claude Code and use /login on this PC."
+        }
+    }
+
+    if (-not $accessToken) {
+        $creds = Get-Content $script:CredPath -Raw | ConvertFrom-Json
+        $o = $creds.claudeAiOauth
+        if (-not $o -or -not $o.accessToken) {
+            throw "No active Claude Code OAuth session. Open Claude Code and use /login on this PC."
+        }
+
+        if ($o.expiresAt -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt [int64]$o.expiresAt)) {
+            throw "Claude Code session expired. Open Claude Code to refresh it."
+        }
+        $accessToken = $o.accessToken
     }
 
     $headers = @{
-        'Authorization'     = "Bearer $($o.accessToken)"
+        'Authorization'     = "Bearer $accessToken"
         'anthropic-beta'    = 'oauth-2025-04-20'
         'anthropic-version' = '2023-06-01'
     }
@@ -99,6 +148,24 @@ function Format-Reset($resetsAt) {
         $rel = if ($h -gt 0) { "${h}h ${m}m" } else { "${m}m" }
         return ("resets in {0}  ({1:h:mm tt})" -f $rel, $dt.LocalDateTime)
     } catch { return '' }
+}
+
+function Format-Money([double]$minorUnits, [string]$currency = 'USD') {
+    $amount = $minorUnits / 100.0
+    $code = if ($currency) { $currency.ToUpperInvariant() } else { 'USD' }
+    switch ($code) {
+        'USD' { return ('$' + $amount.ToString('N2', [Globalization.CultureInfo]::GetCultureInfo('en-US'))) }
+        'CAD' { return ('CA$' + $amount.ToString('N2', [Globalization.CultureInfo]::GetCultureInfo('en-CA'))) }
+        'GBP' { return ([char]0x00A3 + $amount.ToString('N2', [Globalization.CultureInfo]::GetCultureInfo('en-GB'))) }
+        'EUR' { return ([char]0x20AC + $amount.ToString('N2', [Globalization.CultureInfo]::GetCultureInfo('de-DE'))) }
+        default { return ('{0} {1}' -f $code, $amount.ToString('N2', [Globalization.CultureInfo]::InvariantCulture)) }
+    }
+}
+
+function Format-Month-Reset {
+    $now = Get-Date
+    $nextMonth = ([datetime]::new($now.Year, $now.Month, 1)).AddMonths(1)
+    return ("resets {0:MMM d} at {0:h:mm tt}" -f $nextMonth)
 }
 
 # ---------------------------------------------------------------------------
@@ -128,38 +195,64 @@ function Format-Reset($resetsAt) {
         </StackPanel>
       </Grid>
 
-      <!-- 5-hour -->
-      <Grid Margin="0,0,0,2">
-        <TextBlock Text="Session (5h)" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
-        <TextBlock x:Name="Pct5" Text="--%" Foreground="#FFFFFF" FontFamily="Segoe UI Semibold"
-                   FontSize="12" HorizontalAlignment="Right"/>
-      </Grid>
-      <Border x:Name="Bar5Bg" Width="280" Height="7" CornerRadius="4" Background="#33343A" HorizontalAlignment="Left" Margin="0,3,0,2">
-        <Border x:Name="Bar5Fill" Width="0" Height="7" CornerRadius="4" Background="#4ED6A1" HorizontalAlignment="Left"/>
-      </Border>
-      <TextBlock x:Name="Reset5" Text="" Foreground="#76777B" FontFamily="Segoe UI" FontSize="10.5" Margin="0,0,0,10"/>
+      <!-- Current usage-credit accounts -->
+      <StackPanel x:Name="CreditsPanel" Visibility="Collapsed">
+        <TextBlock x:Name="AvailableAmount" Text="--" Foreground="#FFFFFF"
+                   FontFamily="Segoe UI Semibold" FontSize="29" LineHeight="34"/>
+        <TextBlock x:Name="AvailableLabel" Text="available this month" Foreground="#B8B9BD"
+                   FontFamily="Segoe UI" FontSize="11.5" Margin="1,-1,0,12"/>
+        <Grid x:Name="CreditsMeter">
+          <StackPanel>
+            <Grid Margin="0,0,0,2">
+              <TextBlock Text="Monthly usage" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
+              <TextBlock x:Name="SpentPct" Text="--%" Foreground="#FFFFFF"
+                         FontFamily="Segoe UI Semibold" FontSize="12" HorizontalAlignment="Right"/>
+            </Grid>
+            <Border Width="280" Height="7" CornerRadius="4" Background="#33343A"
+                    HorizontalAlignment="Left" Margin="0,3,0,5">
+              <Border x:Name="CreditsFill" Width="0" Height="7" CornerRadius="4"
+                      Background="#4ED6A1" HorizontalAlignment="Left"/>
+            </Border>
+          </StackPanel>
+        </Grid>
+        <TextBlock x:Name="SpentLine" Text="" Foreground="#9A9B9F" FontFamily="Segoe UI"
+                   FontSize="10.5"/>
+        <TextBlock x:Name="MonthReset" Text="" Foreground="#76777B" FontFamily="Segoe UI"
+                   FontSize="10.5" Margin="0,2,0,0"/>
+      </StackPanel>
 
-      <!-- 7-day -->
-      <Grid Margin="0,0,0,2">
-        <TextBlock Text="Weekly (7d)" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
-        <TextBlock x:Name="Pct7" Text="--%" Foreground="#FFFFFF" FontFamily="Segoe UI Semibold"
-                   FontSize="12" HorizontalAlignment="Right"/>
-      </Grid>
-      <Border Width="280" Height="7" CornerRadius="4" Background="#33343A" HorizontalAlignment="Left" Margin="0,3,0,2">
-        <Border x:Name="Bar7Fill" Width="0" Height="7" CornerRadius="4" Background="#4ED6A1" HorizontalAlignment="Left"/>
-      </Border>
-      <TextBlock x:Name="Reset7" Text="" Foreground="#76777B" FontFamily="Segoe UI" FontSize="10.5" Margin="0,0,0,0"/>
-
-      <!-- Opus (optional) -->
-      <StackPanel x:Name="OpusPanel" Visibility="Collapsed" Margin="0,10,0,0">
+      <!-- Legacy rolling-limit accounts -->
+      <StackPanel x:Name="LimitsPanel">
         <Grid Margin="0,0,0,2">
-          <TextBlock Text="Weekly Opus" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
-          <TextBlock x:Name="PctOpus" Text="--%" Foreground="#FFFFFF" FontFamily="Segoe UI Semibold"
+          <TextBlock Text="Session (5h)" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
+          <TextBlock x:Name="Pct5" Text="--%" Foreground="#FFFFFF" FontFamily="Segoe UI Semibold"
                      FontSize="12" HorizontalAlignment="Right"/>
         </Grid>
         <Border Width="280" Height="7" CornerRadius="4" Background="#33343A" HorizontalAlignment="Left" Margin="0,3,0,2">
-          <Border x:Name="BarOpusFill" Width="0" Height="7" CornerRadius="4" Background="#4ED6A1" HorizontalAlignment="Left"/>
+          <Border x:Name="Bar5Fill" Width="0" Height="7" CornerRadius="4" Background="#4ED6A1" HorizontalAlignment="Left"/>
         </Border>
+        <TextBlock x:Name="Reset5" Text="" Foreground="#76777B" FontFamily="Segoe UI" FontSize="10.5" Margin="0,0,0,10"/>
+
+        <Grid Margin="0,0,0,2">
+          <TextBlock Text="Weekly (7d)" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
+          <TextBlock x:Name="Pct7" Text="--%" Foreground="#FFFFFF" FontFamily="Segoe UI Semibold"
+                     FontSize="12" HorizontalAlignment="Right"/>
+        </Grid>
+        <Border Width="280" Height="7" CornerRadius="4" Background="#33343A" HorizontalAlignment="Left" Margin="0,3,0,2">
+          <Border x:Name="Bar7Fill" Width="0" Height="7" CornerRadius="4" Background="#4ED6A1" HorizontalAlignment="Left"/>
+        </Border>
+        <TextBlock x:Name="Reset7" Text="" Foreground="#76777B" FontFamily="Segoe UI" FontSize="10.5"/>
+
+        <StackPanel x:Name="ModelPanel" Visibility="Collapsed" Margin="0,10,0,0">
+          <Grid Margin="0,0,0,2">
+            <TextBlock x:Name="ModelLabel" Text="Weekly model" Foreground="#B8B9BD" FontFamily="Segoe UI" FontSize="12"/>
+            <TextBlock x:Name="PctModel" Text="--%" Foreground="#FFFFFF" FontFamily="Segoe UI Semibold"
+                       FontSize="12" HorizontalAlignment="Right"/>
+          </Grid>
+          <Border Width="280" Height="7" CornerRadius="4" Background="#33343A" HorizontalAlignment="Left" Margin="0,3,0,2">
+            <Border x:Name="BarModelFill" Width="0" Height="7" CornerRadius="4" Background="#4ED6A1" HorizontalAlignment="Left"/>
+          </Border>
+        </StackPanel>
       </StackPanel>
 
       <!-- Status / footer -->
@@ -182,8 +275,11 @@ if (Test-Path $icoPath) {
 
 # Element refs
 $els = @{}
-foreach ($n in 'Pct5','Bar5Fill','Reset5','Pct7','Bar7Fill','Reset7',
-                'OpusPanel','PctOpus','BarOpusFill','Status','CloseBtn','RefreshBtn') {
+foreach ($n in 'CreditsPanel','AvailableAmount','AvailableLabel','CreditsMeter',
+                'SpentPct','CreditsFill','SpentLine','MonthReset','LimitsPanel',
+                'Pct5','Bar5Fill','Reset5','Pct7','Bar7Fill','Reset7',
+                'ModelPanel','ModelLabel','PctModel','BarModelFill',
+                'Status','CloseBtn','RefreshBtn') {
     $els[$n] = $win.FindName($n)
 }
 
@@ -222,23 +318,89 @@ function Update-Widget([switch]$Manual) {
     try {
         $u = Get-Usage
 
-        $p5 = [double]$u.five_hour.utilization
-        $els.Pct5.Text = "{0:0}%" -f $p5
-        Set-Bar $els.Bar5Fill $p5
-        $els.Reset5.Text = Format-Reset $u.five_hour.resets_at
+        $extraProp = $u.PSObject.Properties['extra_usage']
+        $extra = if ($extraProp) { $extraProp.Value } else { $null }
+        $hasCreditNumbers = $extra -and
+            ($null -ne $extra.monthly_limit -or $null -ne $extra.used_credits)
 
-        $p7 = [double]$u.seven_day.utilization
-        $els.Pct7.Text = "{0:0}%" -f $p7
-        Set-Bar $els.Bar7Fill $p7
-        $els.Reset7.Text = Format-Reset $u.seven_day.resets_at
+        if ($hasCreditNumbers) {
+            $els.CreditsPanel.Visibility = 'Visible'
+            $els.LimitsPanel.Visibility = 'Collapsed'
 
-        if ($u.seven_day_opus -and $null -ne $u.seven_day_opus.utilization) {
-            $po = [double]$u.seven_day_opus.utilization
-            $els.OpusPanel.Visibility = 'Visible'
-            $els.PctOpus.Text = "{0:0}%" -f $po
-            Set-Bar $els.BarOpusFill $po
+            $currency = if ($extra.currency) { [string]$extra.currency } else { 'USD' }
+            $hasLimit = $null -ne $extra.monthly_limit
+            $hasUsed = $null -ne $extra.used_credits
+
+            if ($hasLimit -and $hasUsed) {
+                $limit = [double]$extra.monthly_limit
+                $used = [double]$extra.used_credits
+                $available = [math]::Max(0, $limit - $used)
+                $pct = if ($null -ne $extra.utilization) {
+                    [double]$extra.utilization
+                } elseif ($limit -gt 0) {
+                    ($used / $limit) * 100
+                } else {
+                    100
+                }
+
+                $els.AvailableAmount.Text = Format-Money $available $currency
+                $els.AvailableLabel.Text = 'available this month'
+                $els.CreditsMeter.Visibility = 'Visible'
+                $els.SpentPct.Text = "{0:0}%" -f $pct
+                Set-Bar $els.CreditsFill $pct
+                $els.SpentLine.Text = ("{0} of {1} spent" -f
+                    (Format-Money $used $currency), (Format-Money $limit $currency))
+                $els.MonthReset.Text = Format-Month-Reset
+            } elseif (-not $hasLimit -and $hasUsed) {
+                $els.AvailableAmount.Text = 'No limit'
+                $els.AvailableLabel.Text = 'monthly spending is unlimited'
+                $els.CreditsMeter.Visibility = 'Collapsed'
+                $els.SpentLine.Text = ("{0} spent this month" -f (Format-Money ([double]$extra.used_credits) $currency))
+                $els.MonthReset.Text = Format-Month-Reset
+            } else {
+                $els.AvailableAmount.Text = 'Not reported'
+                $els.AvailableLabel.Text = 'available amount'
+                $els.CreditsMeter.Visibility = 'Collapsed'
+                $els.SpentLine.Text = ("monthly limit {0}" -f (Format-Money ([double]$extra.monthly_limit) $currency))
+                $els.MonthReset.Text = Format-Month-Reset
+            }
         } else {
-            $els.OpusPanel.Visibility = 'Collapsed'
+            $els.CreditsPanel.Visibility = 'Collapsed'
+            $els.LimitsPanel.Visibility = 'Visible'
+
+            if ($u.five_hour -and $null -ne $u.five_hour.utilization) {
+                $p5 = [double]$u.five_hour.utilization
+                $els.Pct5.Text = "{0:0}%" -f $p5
+                Set-Bar $els.Bar5Fill $p5
+                $els.Reset5.Text = Format-Reset $u.five_hour.resets_at
+            }
+
+            if ($u.seven_day -and $null -ne $u.seven_day.utilization) {
+                $p7 = [double]$u.seven_day.utilization
+                $els.Pct7.Text = "{0:0}%" -f $p7
+                Set-Bar $els.Bar7Fill $p7
+                $els.Reset7.Text = Format-Reset $u.seven_day.resets_at
+            }
+
+            $modelUsage = $null
+            $modelLabel = ''
+            if ($u.seven_day_sonnet -and $null -ne $u.seven_day_sonnet.utilization) {
+                $modelUsage = $u.seven_day_sonnet
+                $modelLabel = 'Weekly Sonnet'
+            } elseif ($u.seven_day_opus -and $null -ne $u.seven_day_opus.utilization) {
+                $modelUsage = $u.seven_day_opus
+                $modelLabel = 'Weekly Opus'
+            }
+
+            if ($modelUsage) {
+                $pm = [double]$modelUsage.utilization
+                $els.ModelPanel.Visibility = 'Visible'
+                $els.ModelLabel.Text = $modelLabel
+                $els.PctModel.Text = "{0:0}%" -f $pm
+                Set-Bar $els.BarModelFill $pm
+            } else {
+                $els.ModelPanel.Visibility = 'Collapsed'
+            }
         }
 
         # success -> return to the base interval
@@ -271,7 +433,23 @@ $script:Timer.Add_Tick({ Update-Widget })
 $win.Add_SourceInitialized({ Write-Log "window shown"; Update-Widget; $script:Timer.Start() })
 $win.Add_Closed({ $script:Timer.Stop(); if ($script:Mutex) { $script:Mutex.ReleaseMutex() }; Write-Log "closed" })
 
-# Bring to front on first show
-$win.Add_ContentRendered({ $win.Activate() | Out-Null })
+# Bring to front on first show. ScreenshotPath is a deterministic QA hook that
+# renders the real WPF visual without relying on screen-capture permissions.
+$win.Add_ContentRendered({
+    $win.Activate() | Out-Null
+    if ($ScreenshotPath) {
+        $win.UpdateLayout()
+        $width = [int][math]::Ceiling($win.ActualWidth)
+        $height = [int][math]::Ceiling($win.ActualHeight)
+        $bitmap = New-Object Windows.Media.Imaging.RenderTargetBitmap(
+            $width, $height, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
+        $bitmap.Render($win)
+        $encoder = New-Object Windows.Media.Imaging.PngBitmapEncoder
+        $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+        $stream = [IO.File]::Open($ScreenshotPath, [IO.FileMode]::Create)
+        try { $encoder.Save($stream) } finally { $stream.Dispose() }
+        $win.Close()
+    }
+})
 
 [void]$win.ShowDialog()

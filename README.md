@@ -1,7 +1,8 @@
 # Claude Usage Widget
 
-A tiny always-on-top desktop widget that mirrors Claude Code's `/usage` — session
-(5-hour) and weekly (7-day) limit bars — so you can keep it visible on top of any app.
+A tiny always-on-top desktop widget that mirrors Claude Code's current usage model.
+Usage-credit accounts show the real dollar amount available this month; older plan
+accounts automatically fall back to session (5-hour) and weekly (7-day) limit bars.
 
 Zero install: pure PowerShell + WPF (the .NET that ships with Windows). No Node, no Electron.
 
@@ -21,7 +22,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\claude-usage-widget.ps1"
 The window opens at the top-right of your primary screen, always on top.
 - **Drag** anywhere to move it.
 - **↻** refreshes immediately. **✕** closes it.
-- Bars are color-coded: green < 70%, amber 70–90%, red ≥ 90%.
+- The main number is the current monthly amount available (`limit − spent`).
+- The monthly spend bar is color-coded: green < 70%, amber 70–90%, red ≥ 90%.
+- Accounts that still use rolling limits continue to get the legacy percentage view.
 - The footer shows the last update time, or a warning if the token is stale.
 
 ## Custom icon & pinning to the taskbar
@@ -40,6 +43,9 @@ the widget with no console window, uses the custom icon, and carries an
 **AppUserModelID** (`ChaseCole.ClaudeUsage`) so the running window groups under the pinned
 shortcut instead of showing a separate "PowerShell" button.
 
+If the project folder moves, run `setup-taskbar.ps1` again. It also updates an existing
+**Claude Usage** taskbar pin so it cannot keep launching a stale copy from the old path.
+
 Then pin it (Windows 11 blocks *programmatic* taskbar pinning, so this last step is manual):
 
 1. Open Start, search **Claude Usage**, and launch it (or double-click the new
@@ -56,9 +62,12 @@ Press `Win+R`, type `shell:startup`, Enter, then drop a shortcut to
 
 ## How it works
 
-- Reads your OAuth access token **fresh on every poll** from
-  `%USERPROFILE%\.claude\.credentials.json`, then calls
+- Uses a current `CLAUDE_CODE_OAUTH_TOKEN` when Claude Code provides one, otherwise
+  reads the OAuth access token from `%USERPROFILE%\.claude\.credentials.json`, then calls
   `https://api.anthropic.com/api/oauth/usage` — the exact endpoint `/usage` uses.
+- Current usage-credit responses are read from `extra_usage`: `monthly_limit`,
+  `used_credits`, `utilization`, and `currency`. Anthropic returns the money fields
+  in minor units (cents), and the widget converts them for display.
 - **Auto-refresh every 5 minutes** (`$PollSeconds = 300`). Usage moves slowly, so this is
   plenty and keeps request volume low.
 - **Rate-limit backoff:** if the endpoint returns HTTP 429 (Too Many Requests), the widget
@@ -87,11 +96,10 @@ near the top of `claude-usage-widget.ps1`.
 
 ## Notes / limits
 
-- **Token expiry:** if the token expires and Claude Code isn't running to refresh it,
-  the widget shows "Token expired — open/run Claude Code to refresh." It does **not**
-  refresh the token itself (by design, to avoid interfering with Claude Code's session).
-- Opus/Sonnet-specific weekly bars appear only when the API returns them (they're
-  `null` on plans without separate model buckets, so that row stays hidden).
+- **Sign-in:** if no reusable OAuth token is available on this PC, the widget asks you
+  to open Claude Code and run `/login`. It does **not** refresh tokens itself (by
+  design, to avoid interfering with Claude Code's session).
+- Sonnet/Opus-specific weekly bars appear only in legacy mode and only when returned.
 - The endpoint is an internal Claude Code OAuth API, not a documented public API — it
   could change. If the bars stop updating after a Claude Code update, re-check the
   response shape in `Get-Usage` / `Update-Widget`.

@@ -1,6 +1,7 @@
 #requires -Version 5.1
 <#
-  Creates a "Claude Usage" shortcut (Start Menu + this folder) that:
+  Creates a "Claude Usage" shortcut (Start Menu + this folder) and updates an
+  existing pinned taskbar shortcut so every launcher follows this project:
     - launches the widget with no console window
     - uses the custom claude-usage.ico
     - carries AppUserModelID 'ChaseCole.ClaudeUsage' so the taskbar pin resolves
@@ -86,7 +87,7 @@ function New-WidgetShortcut([string]$lnkPath) {
     $lnk.Arguments        = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`""
     $lnk.WorkingDirectory = $here
     $lnk.IconLocation     = "$ico,0"
-    $lnk.Description       = 'Claude usage (5h + weekly) always-on-top widget'
+    $lnk.Description       = 'Claude usage credits and limits always-on-top widget'
     $lnk.WindowStyle      = 7   # minimized host (window itself is shown by WPF)
     $lnk.Save()
     [ChaseOS.LnkAumid]::Set($lnkPath, $appId)
@@ -95,10 +96,14 @@ function New-WidgetShortcut([string]$lnkPath) {
 
 $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Claude Usage.lnk'
 $folderLnk = Join-Path $here 'Claude Usage.lnk'
+$pinnedLnk = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Claude Usage.lnk'
 
 Write-Host "Creating shortcuts (AppUserModelID = $appId)..."
 New-WidgetShortcut $startMenu
 New-WidgetShortcut $folderLnk
+if (Test-Path -LiteralPath $pinnedLnk) {
+    New-WidgetShortcut $pinnedLnk
+}
 
 Write-Host ""
 Write-Host "Done. To pin to the taskbar:" -ForegroundColor Green
@@ -106,4 +111,5 @@ Write-Host "  1. Open Start and search 'Claude Usage' (or double-click the new"
 Write-Host "     'Claude Usage' shortcut in this folder)."
 Write-Host "  2. When the widget is running, right-click its taskbar button"
 Write-Host "     -> Pin to taskbar."
+Write-Host "  Any existing pinned shortcut was updated to this folder."
 Write-Host "  The pinned button uses the custom gauge icon and relaunches the widget."
